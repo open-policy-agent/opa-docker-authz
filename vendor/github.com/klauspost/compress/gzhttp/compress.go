@@ -109,7 +109,8 @@ type GzipResponseWriter struct {
 	zw          writer.ZstdWriter
 	zstdJitter  []byte // Jitter to write as skippable frame on Close
 
-	code int // Saves the WriteHeader value.
+	code        int  // Saves the WriteHeader value.
+	wroteHeader bool // A final status has been selected, even while buffering.
 
 	minSize          int    // Specifies the minimum response size to gzip. If the response length is bigger than this value, it is compressed.
 	buf              []byte // Holds the first part of the write before reaching the minSize or the end of the write.
@@ -135,6 +136,9 @@ func (w GzipResponseWriterWithCloseNotify) CloseNotify() <-chan bool {
 
 // Write appends data to the gzip writer.
 func (w *GzipResponseWriter) Write(b []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
 	// Compression writer is initialized. Use it.
 	if w.gw != nil {
 		return w.gw.Write(b)
@@ -163,7 +167,7 @@ func (w *GzipResponseWriter) Write(b []byte) (int, error) {
 	hdr := w.Header()
 
 	// Only continue if they didn't already choose an encoding or a known unhandled content length or type.
-	if len(hdr[HeaderNoCompression]) == 0 && hdr.Get(contentEncoding) == "" && hdr.Get(contentRange) == "" {
+	if len(hdr[HeaderNoCompression]) == 0 && hdr.Get(contentEncoding) == "" && !w.partialContent() {
 		// Check more expensive parts now.
 		cl, _ := atoi(hdr.Get(contentLength))
 		ct := hdr.Get(contentType)
@@ -225,6 +229,14 @@ func (w *GzipResponseWriter) Unwrap() http.ResponseWriter {
 
 var castagnoliTable = crc32.MakeTable(crc32.Castagnoli)
 
+// partialContent reports whether the response is a part of the representation,
+// which must not be compressed on the fly. A single range is marked by a
+// Content-Range header, but the multipart/byteranges answer to a request for
+// several ranges has none, so the 206 status is checked as well.
+func (w *GzipResponseWriter) partialContent() bool {
+	return w.code == http.StatusPartialContent || w.Header().Get(contentRange) != ""
+}
+
 // startCompression initializes the compression writer and writes the buffer.
 func (w *GzipResponseWriter) startCompression(remain []byte) error {
 	// Set the Content-Encoding header based on encoding type.
@@ -235,6 +247,11 @@ func (w *GzipResponseWriter) startCompression(remain []byte) error {
 		w.Header().Set(contentEncoding, "zstd")
 	default:
 		return w.startPlain()
+	}
+
+	// The handler may have replaced the Vary header that the wrapper added.
+	if !varyListsAcceptEncoding(w.Header()) {
+		w.Header().Add(vary, acceptEncoding)
 	}
 
 	// if the Content-Length is already set, then calls to Write on compression
@@ -389,16 +406,17 @@ func (w *GzipResponseWriter) startPlain() error {
 // WriteHeader just saves the response code until close or GZIP effective writes.
 // In the specific case of 1xx status codes, WriteHeader is directly calling the wrapped ResponseWriter.
 func (w *GzipResponseWriter) WriteHeader(code int) {
+	if w.wroteHeader {
+		return
+	}
 	// Handle informational headers
-	// This is gated to not forward 1xx responses on builds prior to go1.20.
 	if code >= 100 && code <= 199 {
 		w.ResponseWriter.WriteHeader(code)
 		return
 	}
 
-	if w.code == 0 {
-		w.code = code
-	}
+	w.wroteHeader = true
+	w.code = code
 }
 
 // init grabs a new compression writer from the appropriate pool.
@@ -434,7 +452,6 @@ func (w *GzipResponseWriter) Close() error {
 		var (
 			ct = w.Header().Get(contentType)
 			ce = w.Header().Get(contentEncoding)
-			cr = w.Header().Get(contentRange)
 		)
 
 		// Detects the response content-type when it does not exist and the response has a body.
@@ -448,7 +465,7 @@ func (w *GzipResponseWriter) Close() error {
 			}
 		}
 
-		if len(w.buf) == 0 || len(w.buf) < w.minSize || len(w.Header()[HeaderNoCompression]) != 0 || ce != "" || cr != "" || !w.contentTypeFilter(ct) {
+		if len(w.buf) == 0 || len(w.buf) < w.minSize || len(w.Header()[HeaderNoCompression]) != 0 || ce != "" || w.partialContent() || !w.contentTypeFilter(ct) {
 			// Compression not triggered, write out regular response.
 			return w.startPlain()
 		}
@@ -497,22 +514,28 @@ func (w *GzipResponseWriter) writeZstdSkippableFrame(data []byte) error {
 }
 
 // Flush flushes the underlying compression writer and then the underlying
-// http.ResponseWriter if it is an http.Flusher. This makes GzipResponseWriter
-// an http.Flusher.
+// http.ResponseWriter, using http.ResponseController so writers that only
+// expose Unwrap are flushed too. This makes GzipResponseWriter an http.Flusher.
 // If not enough bytes has been written to determine if we have reached minimum size,
 // this will be ignored.
 // If nothing has been written yet, nothing will be flushed.
 func (w *GzipResponseWriter) Flush() {
+	_ = w.FlushError()
+}
+
+// FlushError is like Flush, but returns the error from flushing the encoder
+// or the underlying http.ResponseWriter.
+// http.ResponseController uses it in preference to Flush.
+func (w *GzipResponseWriter) FlushError() error {
 	if w.gw == nil && w.zw == nil && !w.ignore {
 		if len(w.buf) == 0 {
 			// Nothing written yet.
-			return
+			return nil
 		}
 		var (
 			cl, _ = atoi(w.Header().Get(contentLength))
 			ct    = w.Header().Get(contentType)
 			ce    = w.Header().Get(contentEncoding)
-			cr    = w.Header().Get(contentRange)
 		)
 
 		// Detects the response content-type when it does not exist and the response has a body.
@@ -531,32 +554,36 @@ func (w *GzipResponseWriter) Flush() {
 		}
 
 		// See if we should compress...
-		if len(w.Header()[HeaderNoCompression]) == 0 && ce == "" && cr == "" && cl >= w.minSize && w.contentTypeFilter(ct) {
-			w.startCompression(nil)
+		if len(w.Header()[HeaderNoCompression]) == 0 && ce == "" && !w.partialContent() && cl >= w.minSize && w.contentTypeFilter(ct) {
+			if err := w.startCompression(nil); err != nil {
+				return err
+			}
 		} else {
-			w.startPlain()
+			if err := w.startPlain(); err != nil {
+				return err
+			}
 		}
 	}
 
 	if w.gw != nil {
-		w.gw.Flush()
+		if err := w.gw.Flush(); err != nil {
+			return err
+		}
 	}
 	if w.zw != nil {
-		w.zw.Flush()
+		if err := w.zw.Flush(); err != nil {
+			return err
+		}
 	}
 
-	if fw, ok := w.ResponseWriter.(http.Flusher); ok {
-		fw.Flush()
-	}
+	return http.NewResponseController(w.ResponseWriter).Flush()
 }
 
-// Hijack implements http.Hijacker. If the underlying ResponseWriter is a
-// Hijacker, its Hijack method is returned. Otherwise an error is returned.
+// Hijack implements http.Hijacker. It hijacks the underlying ResponseWriter
+// through http.ResponseController, which also follows Unwrap.
+// http.ErrNotSupported is returned if nothing underneath supports it.
 func (w *GzipResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	if hj, ok := w.ResponseWriter.(http.Hijacker); ok {
-		return hj.Hijack()
-	}
-	return nil, nil, fmt.Errorf("http.Hijacker interface is not supported")
+	return http.NewResponseController(w.ResponseWriter).Hijack()
 }
 
 // verify Hijacker interface implementation
@@ -615,11 +642,18 @@ func NewWrapper(opts ...option) (func(http.Handler) http.HandlerFunc, error) {
 		return func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Add(vary, acceptEncoding)
 			if c.allowCompressedRequests && contentGzip(r) {
-				r.Header.Del(contentEncoding)
+				if rest, _ := splitOuterCoding(joinFieldLines(r, contentEncoding)); rest != "" {
+					r.Header.Set(contentEncoding, rest)
+				} else {
+					r.Header.Del(contentEncoding)
+				}
+				// The decoded length is unknown, as for a response Transport decodes.
+				r.Header.Del(contentLength)
+				r.ContentLength = -1
 				r.Body = &gzipReader{body: r.Body}
 			}
 
-			enc := selectEncoding(r, c.gzipEnabled, c.zstdEnabled, c.preferZstd)
+			enc := selectEncoding(r, c.gzipEnabled, c.zstdEnabled, c.preferZstd, c.acceptWildcards)
 			if enc != encodingNone {
 				gw := grwPool.Get().(*GzipResponseWriter)
 				*gw = GzipResponseWriter{
@@ -714,6 +748,8 @@ type config struct {
 	zstdWriter  writer.ZstdWriterFactory
 	preferZstd  bool
 	gzipEnabled bool
+
+	acceptWildcards bool
 }
 
 func (c *config) validate() error {
@@ -831,6 +867,17 @@ func ZstdImplementation(zw writer.ZstdWriterFactory) option {
 func PreferZstd(prefer bool) option {
 	return func(c *config) {
 		c.preferZstd = prefer
+	}
+}
+
+// AcceptWildcards sets whether a "*" entry in Accept-Encoding selects
+// gzip or zstd when the encoding is not listed by name.
+// RFC 9110 allows this, but many servers ignore "*", and clients that send
+// it often expect raw bytes, so it is disabled by default.
+// Use PreferZstd(false) to answer "*" with gzip rather than zstd.
+func AcceptWildcards(b bool) option {
+	return func(c *config) {
+		c.acceptWildcards = b
 	}
 }
 
@@ -988,10 +1035,48 @@ func RandomJitter(n, buffer int, paranoid bool) option {
 	}
 }
 
-// contentGzip returns true if the given HTTP request indicates that it gzipped.
+// varyListsAcceptEncoding reports whether the Vary header lists Accept-Encoding or "*".
+func varyListsAcceptEncoding(h http.Header) bool {
+	for _, v := range h.Values(vary) {
+		for field := range strings.SplitSeq(v, ",") {
+			field = strings.TrimSpace(field)
+			if field == "*" || strings.EqualFold(field, acceptEncoding) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// contentGzip returns true if the outermost content coding of the request body is gzip.
 func contentGzip(r *http.Request) bool {
-	// See more detail in `acceptsGzip`
-	return r.Method != http.MethodHead && r.Body != nil && parseEncodingGzip(r.Header.Get(contentEncoding)) > 0
+	if r.Method == http.MethodHead || r.Body == nil {
+		return false
+	}
+	// Content-Encoding lists codings in the order they were applied, so only the
+	// last one is removable here.
+	_, outer := splitOuterCoding(joinFieldLines(r, contentEncoding))
+	coding, _, err := parseCoding(outer)
+	return err == nil && coding == "gzip"
+}
+
+// joinFieldLines returns the field lines for key as the single comma list they
+// are equivalent to. A sender may split a list across lines (RFC 9110, section 5.3).
+func joinFieldLines(r *http.Request, key string) string {
+	v := r.Header.Values(key)
+	if len(v) == 1 {
+		return v[0]
+	}
+	return strings.Join(v, ", ")
+}
+
+// splitOuterCoding splits a Content-Encoding value into the codings that stay
+// applied and the outermost one.
+func splitOuterCoding(s string) (rest, outer string) {
+	if i := strings.LastIndexByte(s, ','); i >= 0 {
+		return strings.TrimSpace(s[:i]), s[i+1:]
+	}
+	return "", s
 }
 
 // acceptsGzip returns true if the given HTTP request indicates that it will
@@ -1001,23 +1086,23 @@ func acceptsGzip(r *http.Request) bool {
 	// due to a bug in nginx:
 	//   https://trac.nginx.org/nginx/ticket/358
 	//   https://golang.org/issue/5522
-	return r.Method != http.MethodHead && parseEncodingGzip(r.Header.Get(acceptEncoding)) > 0
+	return r.Method != http.MethodHead && parseEncodingGzip(joinFieldLines(r, acceptEncoding)) > 0
 }
 
 // selectEncoding determines the best encoding based on Accept-Encoding header.
-func selectEncoding(r *http.Request, gzipEnabled, zstdEnabled, preferZstd bool) encoding {
+func selectEncoding(r *http.Request, gzipEnabled, zstdEnabled, preferZstd, acceptWildcards bool) encoding {
 	// Don't compress HEAD requests due to nginx bug.
 	if r.Method == http.MethodHead {
 		return encodingNone
 	}
 
-	ae := r.Header.Get(acceptEncoding)
+	ae := joinFieldLines(r, acceptEncoding)
 	if ae == "" {
 		return encodingNone
 	}
 
-	gzipQ := parseEncodingQValue(ae, "gzip")
-	zstdQ := parseEncodingQValue(ae, "zstd")
+	gzipQ := parseEncodingQValue(ae, "gzip", acceptWildcards)
+	zstdQ := parseEncodingQValue(ae, "zstd", acceptWildcards)
 
 	// Neither accepted
 	if (!gzipEnabled || gzipQ <= 0) && (!zstdEnabled || zstdQ <= 0) {
@@ -1053,8 +1138,12 @@ func selectEncoding(r *http.Request, gzipEnabled, zstdEnabled, preferZstd bool) 
 }
 
 // parseEncodingQValue returns the qvalue for a specific encoding.
-func parseEncodingQValue(header, enc string) float64 {
+// If wildcard is true, a "*" entry applies when the encoding is not listed
+// by name; an entry naming the encoding always takes precedence
+// (RFC 9110, section 12.5.3).
+func parseEncodingQValue(header, enc string, wildcard bool) float64 {
 	header = strings.TrimSpace(header)
+	wildcardQ := -1.0
 	for len(header) > 0 {
 		stop := strings.IndexByte(header, ',')
 		if stop < 0 {
@@ -1064,10 +1153,16 @@ func parseEncodingQValue(header, enc string) float64 {
 		if coding == enc {
 			return qvalue
 		}
+		if wildcard && coding == "*" && wildcardQ < 0 {
+			wildcardQ = qvalue
+		}
 		if stop == len(header) {
 			break
 		}
 		header = header[stop+1:]
+	}
+	if wildcardQ > 0 {
+		return wildcardQ
 	}
 	return 0
 }
@@ -1095,24 +1190,7 @@ func handleContentType(contentTypes []parsedContentType, ct string) bool {
 
 // parseEncodingGzip returns the qvalue of gzip compression.
 func parseEncodingGzip(s string) float64 {
-	s = strings.TrimSpace(s)
-
-	for len(s) > 0 {
-		stop := strings.IndexByte(s, ',')
-		if stop < 0 {
-			stop = len(s)
-		}
-		coding, qvalue, _ := parseCoding(s[:stop])
-
-		if coding == "gzip" {
-			return qvalue
-		}
-		if stop == len(s) {
-			break
-		}
-		s = s[stop+1:]
-	}
-	return 0
+	return parseEncodingQValue(s, "gzip", false)
 }
 
 func parseEncodings(s string) (codings, error) {
@@ -1291,13 +1369,17 @@ func (n *NoGzipResponseWriter) CloseNotify() <-chan bool {
 }
 
 func (n *NoGzipResponseWriter) Flush() {
+	_ = n.FlushError()
+}
+
+// FlushError is like Flush, but returns the error from flushing the
+// underlying http.ResponseWriter.
+func (n *NoGzipResponseWriter) FlushError() error {
 	if !n.hdrCleaned {
 		n.ResponseWriter.Header().Del(HeaderNoCompression)
 		n.hdrCleaned = true
 	}
-	if f, ok := n.ResponseWriter.(http.Flusher); ok {
-		f.Flush()
-	}
+	return http.NewResponseController(n.ResponseWriter).Flush()
 }
 
 func (n *NoGzipResponseWriter) Header() http.Header {
