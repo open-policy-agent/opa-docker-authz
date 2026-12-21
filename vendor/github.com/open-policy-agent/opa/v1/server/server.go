@@ -31,6 +31,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/open-policy-agent/opa/internal/json/patch"
+	"github.com/open-policy-agent/opa/internal/server/bodylimit"
 	"github.com/open-policy-agent/opa/v1/ast"
 	"github.com/open-policy-agent/opa/v1/bundle"
 	"github.com/open-policy-agent/opa/v1/config"
@@ -42,6 +43,8 @@ import (
 	"github.com/open-policy-agent/opa/v1/plugins/status"
 	"github.com/open-policy-agent/opa/v1/rego"
 	"github.com/open-policy-agent/opa/v1/server/authorizer"
+	"github.com/open-policy-agent/opa/v1/server/internal/apis"
+	"github.com/open-policy-agent/opa/v1/server/internal/policyapi"
 	"github.com/open-policy-agent/opa/v1/server/types"
 	"github.com/open-policy-agent/opa/v1/server/writer"
 	"github.com/open-policy-agent/opa/v1/storage"
@@ -108,12 +111,14 @@ type Server struct {
 	Handler           http.Handler
 	DiagnosticHandler http.Handler
 
+	packageMatcher              *policyapi.Matcher
 	router                      *http.ServeMux
 	addrs                       []string
 	diagAddrs                   []string
 	h2cEnabled                  bool
 	authentication              AuthenticationScheme
 	authorization               AuthorizationScheme
+	v2Compatible                bool
 	cert                        *tls.Certificate
 	tlsConfigMtx                sync.RWMutex
 	certFile                    string
@@ -153,6 +158,7 @@ type Server struct {
 
 	compileUnknownsCache     *lru.Cache[string, []ast.Ref]
 	compileMaskingRulesCache *lru.Cache[string, ast.Ref]
+	compileSchemasCache      *lru.Cache[string, any]
 }
 
 // Metrics defines the interface that the server requires for recording HTTP
@@ -187,17 +193,24 @@ func New() *Server {
 	s := Server{}
 	s.compileUnknownsCache, _ = lru.New[string, []ast.Ref](unknownsCacheSize)
 	s.compileMaskingRulesCache, _ = lru.New[string, ast.Ref](maskingRuleCacheSize)
+	s.compileSchemasCache, _ = lru.New[string, any](schemasCacheSize)
 	return &s
 }
 
 // Init initializes the server. This function MUST be called before starting any loops
 // from s.Listeners().
 func (s *Server) Init(ctx context.Context) (*Server, error) {
+	s.v2Compatible = s.manager.ParserOptions().RegoVersion == ast.RegoV2
+
 	// The hooks below and the authorization middleware both read these.
 	cacheConfig := s.manager.InterQueryBuiltinCacheConfig()
 	s.interQueryBuiltinCache = iCache.NewInterQueryCacheWithContext(ctx, cacheConfig)
 	s.interQueryBuiltinValueCache = iCache.NewInterQueryValueCache(ctx, cacheConfig)
 	s.manager.RegisterCacheTrigger(s.updateCacheConfig)
+
+	if err := s.initPolicyAPI(); err != nil {
+		return nil, err
+	}
 
 	mainRouter, diagRouter := s.initRouters()
 
@@ -1034,6 +1047,7 @@ func (s *Server) reload(_ context.Context, _ storage.Transaction, evt storage.Tr
 	if evt.PolicyChanged() {
 		s.compileUnknownsCache.Purge()
 		s.compileMaskingRulesCache.Purge()
+		s.compileSchemasCache.Purge()
 	}
 }
 
@@ -1055,7 +1069,7 @@ func (s *Server) v0QueryPath(w http.ResponseWriter, r *http.Request, urlPath str
 
 	input, goInput, err := readInputV0(r)
 	if err != nil {
-		writer.ErrorString(w, http.StatusBadRequest, types.CodeInvalidParameter, fmt.Errorf("unexpected parse error for input: %w", err))
+		writer.ErrorString(w, bodylimit.ErrorStatus(s.v2Compatible, err), types.CodeInvalidParameter, fmt.Errorf("unexpected parse error for input: %w", err))
 		return
 	}
 
@@ -1388,7 +1402,7 @@ func (s *Server) v1CompilePost(w http.ResponseWriter, r *http.Request) {
 
 	req, err := readRequest(r, compileRequestFromMap)
 	if err != nil {
-		writer.Error(w, http.StatusBadRequest, types.NewErrorV1(types.CodeInvalidParameter, "%v", err))
+		writer.Error(w, bodylimit.ErrorStatus(s.v2Compatible, err), types.NewErrorV1(types.CodeInvalidParameter, "%v", err))
 		return
 	}
 
@@ -1647,7 +1661,7 @@ func (s *Server) v1DataPatch(w http.ResponseWriter, r *http.Request) {
 
 	m.Timer(metrics.RegoInputParse).Start()
 	if err := util.NewJSONDecoder(r.Body).Decode(&ops); err != nil {
-		writer.ErrorString(w, http.StatusBadRequest, types.CodeInvalidParameter, err)
+		writer.ErrorString(w, bodylimit.ErrorStatus(s.v2Compatible, err), types.CodeInvalidParameter, err)
 		return
 	}
 	m.Timer(metrics.RegoInputParse).Stop()
@@ -1714,7 +1728,7 @@ func (s *Server) v1DataPost(w http.ResponseWriter, r *http.Request) {
 
 	parsed, err := readInputPostV1(r)
 	if err != nil {
-		writer.ErrorString(w, http.StatusBadRequest, types.CodeInvalidParameter, err)
+		writer.ErrorString(w, bodylimit.ErrorStatus(s.v2Compatible, err), types.CodeInvalidParameter, err)
 		return
 	}
 
@@ -1935,7 +1949,7 @@ func (s *Server) v1DataPut(w http.ResponseWriter, r *http.Request) {
 	m.Timer(metrics.RegoInputParse).Start()
 	var value any
 	if err := util.NewJSONDecoder(r.Body).Decode(&value); err != nil {
-		writer.ErrorString(w, http.StatusBadRequest, types.CodeInvalidParameter, err)
+		writer.ErrorString(w, bodylimit.ErrorStatus(s.v2Compatible, err), types.CodeInvalidParameter, err)
 		return
 	}
 	m.Timer(metrics.RegoInputParse).Stop()
@@ -2133,6 +2147,12 @@ func (s *Server) v1PoliciesGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	c := s.getCompiler()
+	if err := s.checkStoredPolicyProtected(r.Context(), path, bs, c); err != nil {
+		writer.ErrorAuto(w, err)
+		return
+	}
+
 	resp := types.PolicyGetResponseV1{
 		Result: types.PolicyV1{
 			ID:  path,
@@ -2171,6 +2191,10 @@ func (s *Server) v1PoliciesList(w http.ResponseWriter, r *http.Request) {
 			writer.ErrorAuto(w, err)
 			return
 		}
+		// Protected modules are omitted silently.
+		if err := s.checkStoredPolicyProtected(ctx, id, bs, c); err != nil {
+			continue
+		}
 		policy := types.PolicyV1{
 			ID:  id,
 			Raw: util.ByteSliceToString(bs),
@@ -2193,7 +2217,7 @@ func (s *Server) v1PoliciesPut(w http.ResponseWriter, r *http.Request) {
 
 	buf, err := io.ReadAll(r.Body)
 	if err != nil {
-		writer.ErrorString(w, http.StatusBadRequest, types.CodeInvalidParameter, err)
+		writer.ErrorString(w, bodylimit.ErrorStatus(s.v2Compatible, err), types.CodeInvalidParameter, err)
 		return
 	}
 
@@ -2245,6 +2269,12 @@ func (s *Server) v1PoliciesPut(w http.ResponseWriter, r *http.Request) {
 	if parsedMod == nil {
 		s.store.Abort(ctx, txn)
 		writer.Error(w, http.StatusBadRequest, types.NewErrorV1(types.CodeInvalidParameter, "empty module"))
+		return
+	}
+
+	// Must run before checkPolicyPackageScope, whose error names the path.
+	if err := s.checkProtectedPackage(ctx, parsedMod.Package); err != nil {
+		s.abortAuto(ctx, txn, w, err)
 		return
 	}
 
@@ -2366,7 +2396,7 @@ func (s *Server) v1QueryPost(w http.ResponseWriter, r *http.Request) {
 
 	request, err := readRequest(r, queryRequestFromMap)
 	if err != nil {
-		writer.Error(w, http.StatusBadRequest, types.NewErrorV1(types.CodeInvalidParameter, "%v", err))
+		writer.Error(w, bodylimit.ErrorStatus(s.v2Compatible, err), types.NewErrorV1(types.CodeInvalidParameter, "%v", err))
 		return
 	}
 	qStr := request.Query
@@ -2453,6 +2483,13 @@ func (s *Server) v1StatusGet(w http.ResponseWriter, r *http.Request) {
 	writer.JSONOK(w, types.StatusResponseV1{Result: &st}, pretty(r))
 }
 
+// checkPolicyIDScope checks the module stored under id before the Policy API
+// replaces or deletes it, based on the stored module's package:
+//
+//  1. the package must not be protected (see checkProtectedPackage), and
+//  2. the package must not be owned by a bundle (see checkPolicyPackageScope).
+//
+// It returns a storage not-found error if id doesn't exist.
 func (s *Server) checkPolicyIDScope(ctx context.Context, txn storage.Transaction, id string) error {
 	bs, err := s.store.GetPolicy(ctx, txn, id)
 	if err != nil {
@@ -2464,7 +2501,93 @@ func (s *Server) checkPolicyIDScope(ctx context.Context, txn storage.Transaction
 		return err
 	}
 
+	// Must run before checkPolicyPackageScope, whose error names the path.
+	if err := s.checkProtectedPackage(ctx, module.Package); err != nil {
+		return err
+	}
+
 	return s.checkPolicyPackageScope(ctx, txn, module.Package)
+}
+
+// errProtectedPackage is the error returned to clients when the Policy API
+// rejects access to a protected package. It deliberately names neither
+// the package, nor the matched entry, nor the configuration key.
+const errProtectedPackage = types.BadRequestErr("policy API access to protected packages is not allowed")
+
+var defaultPackageMatcher = policyapi.NewDefaultMatcher()
+
+func (s *Server) getPackageMatcher() *policyapi.Matcher {
+	if s.packageMatcher == nil {
+		return defaultPackageMatcher
+	}
+	return s.packageMatcher
+}
+
+// initPolicyAPI reads the server.apis.policy configuration. It is read once at
+// startup; changes require a restart.
+func (s *Server) initPolicyAPI() error {
+	var raw []byte
+	if cfg := s.manager.GetConfig(); cfg.Server != nil {
+		raw = cfg.Server.APIs
+	}
+
+	a, err := apis.Parse(raw)
+	if err != nil {
+		return err
+	}
+
+	m, err := a.Policy.Matcher()
+	if err != nil {
+		return err
+	}
+	s.packageMatcher = m
+
+	logger := s.manager.Logger()
+	if m.SystemAllowed() {
+		logger.Warn("Policy API access to package \"system\" is not protected: a client allowed to write policies can redefine authorization and decision log masking. See server.apis.policy.protected_packages.")
+	}
+	if allowed := m.AllowedPackages(); len(allowed) > 0 {
+		logger.Info("Policy API protected package exceptions (server.apis.policy.allowed_packages): %v", allowed)
+	}
+	return nil
+}
+
+// checkProtectedPackage returns errProtectedPackage if pkg is protected from
+// the Policy API. The package is only logged server-side.
+func (s *Server) checkProtectedPackage(ctx context.Context, pkg *ast.Package) error {
+	path, err := storage.NewPathForRef(pkg.Path)
+	if err != nil {
+		return err
+	}
+	if !s.getPackageMatcher().Protected(path) {
+		return nil
+	}
+
+	logger := s.manager.Logger()
+	if rctx, ok := logging.FromContext(ctx); ok {
+		logger = logger.WithFields(rctx.Fields())
+	}
+	logger.Debug("Policy API request rejected: package %v is protected.", pkg.Path)
+	return errProtectedPackage
+}
+
+// checkStoredPolicyProtected checks the package of the stored module id. It
+// takes the package from the compiler when available, and otherwise parses
+// raw. An error is returned if the package can't be determined.
+func (s *Server) checkStoredPolicyProtected(ctx context.Context, id string, raw []byte, c *ast.Compiler) error {
+	var mod *ast.Module
+	if c != nil {
+		mod = c.Modules[id]
+	}
+	if mod == nil {
+		var err error
+		mod, err = ast.ParseModuleWithOpts(id, util.ByteSliceToString(raw), s.manager.ParserOptions())
+		if err != nil || mod == nil {
+			s.manager.Logger().Debug("Policy API: could not determine package of stored module %q: %v", id, err)
+			return errProtectedPackage
+		}
+	}
+	return s.checkProtectedPackage(ctx, mod.Package)
 }
 
 func (s *Server) checkPolicyPackageScope(ctx context.Context, txn storage.Transaction, pkg *ast.Package) error {
