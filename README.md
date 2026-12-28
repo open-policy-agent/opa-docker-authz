@@ -67,6 +67,29 @@ $ sudo kill -HUP $(pidof dockerd)
 
 The Docker daemon will now send authorization requests for all Docker client API calls, to the `opa-docker-authz` plugin, for evaluation.
 
+#### Docker Desktop on Windows with WSL2
+
+When using Docker Desktop with WSL2, specify the policy directory on the Windows host using `/mnt/host/c/`. This prefix corresponds to the root of the Windows `C:` drive. Replace `<PATH-TO-POLICY-DIRECTORY>` with the path to the directory containing `authz.rego`. Also replace `<VERSION>` with a release tag (e.g., `v0.11`).
+
+```bash
+docker plugin install --disable \
+  --alias opa-docker-authz \
+  ghcr.io/open-policy-agent/opa-docker-authz:<VERSION> \
+  policy.source=/mnt/host/c/<PATH-TO-POLICY-DIRECTORY> \
+  opa-args="-policy-file /opa/authz.rego"
+
+docker plugin enable opa-docker-authz
+```
+
+Configure Docker Engine either through **Settings → Docker Engine** in Docker Desktop or by editing `%USERPROFILE%\.docker\daemon.json` directly. Add `"authorization-plugins": ["opa-docker-authz"]` as a top-level property of the JSON configuration, alongside existing properties such as `builder` and `experimental`. 
+Restart Docker Desktop to apply the configuration.
+
+Verify that the authorization plugin is registered:
+
+```bash
+docker info --format '{{json .Plugins.Authorization}}'
+```
+
 **Legacy Plugin**
 
 If you prefer to use the legacy plugin, it needs to be started as a container, before applying the same configuration to the Docker daemon, as detailed above:
