@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -309,19 +310,13 @@ func regoSyntax(p string) int {
 
 func initOPA(ctx context.Context, configFile string) (*sdk.OPA, error) {
 
-	buf, err := os.Open(configFile)
+	config, err := os.ReadFile(configFile)
 	if err != nil {
 		return nil, err
 	}
 
-	defer func() {
-		if err = buf.Close(); err != nil {
-			log.Fatal(err)
-		}
-	}()
-
 	options := sdk.Options{
-		Config: buf,
+		Config: bytes.NewReader(config),
 	}
 
 	return sdk.New(ctx, options)
@@ -337,6 +332,9 @@ func normalizeAllowPath(path string, useConfig bool) string {
 	}
 	return path
 }
+
+// serveUnix is a variable so that tests can run main() without a real socket.
+var serveUnix = (*authorization.Handler).ServeUnix
 
 func main() {
 
@@ -393,7 +391,7 @@ func main() {
 
 	h := authorization.NewHandler(p)
 	log.Println("Starting server.")
-	err := h.ServeUnix(*pluginName, 0)
+	err := serveUnix(h, *pluginName, 0)
 	if err != nil {
 		log.Printf("Failed serving on socket: %v", err)
 	}

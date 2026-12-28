@@ -28,6 +28,14 @@ jobs:
     - name: Unit Test
       run: make test
 
+    - name: Report coverage
+      run: |
+        {
+          echo '```'
+          go tool cover -func=coverage.out
+          echo '```'
+        } >> "$GITHUB_STEP_SUMMARY"
+
   lint:
     name: Lint
     runs-on: ubuntu-latest
