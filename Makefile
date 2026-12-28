@@ -21,7 +21,7 @@ fmt:
 	docker run --rm -v $(shell pwd):/app -w /app golangci/golangci-lint:${GOLANGCI_LINT_VERSION} golangci-lint run -v --fix
 
 test:
-	go test
+	go test -coverprofile=coverage.out
 
 build:
 	@docker container run --rm \
